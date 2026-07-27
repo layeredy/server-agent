@@ -451,7 +451,7 @@ func main() {
 	ingestURL = baseURL + "/api/servers/ingest"
 
 	fmt.Print(banner + "\n")
-	fmt.Printf("Starting Layered Server Uptime Agent (v%s)...\n", AgentVersion)
+	fmt.Printf("Starting Layeredy Server Uptime Agent (v%s)...\n", AgentVersion)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
