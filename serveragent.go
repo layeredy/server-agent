@@ -5,7 +5,11 @@
 // Configuration:
 //   LAYEREDY_TOKEN    (required)  Per-install token from the dashboard.
 //   LAYEREDY_URL      (optional)  Base URL of the platform. Default: https://app.layeredy.com | Generally, you do not need to change this unless you have a Layeredy Enterprise instance.
-//   LAYEREDY_INTERVAL (optional)  Report interval in seconds. Default/API min: 60. 
+//   LAYEREDY_INTERVAL (optional)  Metrics report interval in seconds. Default/min: 5, max: 3600.
+//   LAYEREDY_CONTAINERS (optional) Report Docker/Podman containers. Default: true.
+//   LAYEREDY_SERVICES   (optional) Report systemd services. Default: true.
+//   LAYEREDY_PACKAGES   (optional) Report pending package updates. Default: true.
+//   LAYEREDY_DOCKER_SOCKET (optional) Container runtime socket. Default: auto-detect.
 //
 // NOTICE: Make sure to whitelist app.layeredy.com in your firewall if you have one, so the agent can report metrics to the Layeredy platform.
 //
@@ -24,27 +28,28 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
-const AgentVersion = "1.0.0"
+const AgentVersion = "1.1.0"
 
-var (
-	token           string
-	baseURL         string
-	intervalSeconds int
-	ingestURL       string
+const (
+	defaultIntervalSeconds = 5
+	minIntervalSeconds     = 5
+	maxIntervalSeconds     = 3600
 )
 
-// ---- env loader ------------------------------------------------------
+var (
+	token        string
+	baseURL      string
+	ingestURL    string
+	inventoryURL string
+)
 
 func loadDotEnv() {
 	envPath := os.Getenv("LAYEREDY_ENV_FILE")
@@ -96,331 +101,100 @@ func log(msg string) {
 	fmt.Printf("[layeredy-server-agent] %s %s\n", time.Now().UTC().Format(time.RFC3339), msg)
 }
 
-// ---- Metric collection -----------------------------------------------
+var httpClient = &http.Client{Timeout: 15 * time.Second}
 
-type cpuTimes struct {
-	idle  uint64
-	total uint64
-}
-
-func readCpuTimes() (cpuTimes, error) {
-	f, err := os.Open("/proc/stat")
-	if err != nil {
-		return cpuTimes{}, err
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "cpu ") {
-			continue
-		}
-		fields := strings.Fields(line)[1:]
-		var total uint64
-		var idle uint64
-		for i, field := range fields {
-			v, err := strconv.ParseUint(field, 10, 64)
-			if err != nil {
-				continue
-			}
-			total += v
-			// fields order: user nice system idle iowait irq softirq steal guest guest_nice
-			if i == 3 {
-				idle = v
-			}
-		}
-		return cpuTimes{idle: idle, total: total}, nil
-	}
-	return cpuTimes{}, fmt.Errorf("cpu line not found")
-}
-
-func measureCpuUsage(sample time.Duration) *float64 {
-	start, err := readCpuTimes()
-	if err != nil {
-		return nil
-	}
-	time.Sleep(sample)
-	end, err := readCpuTimes()
-	if err != nil {
-		return nil
-	}
-	idleDiff := float64(end.idle - start.idle)
-	totalDiff := float64(end.total - start.total)
-	if totalDiff <= 0 {
-		return nil
-	}
-	usage := (1 - idleDiff/totalDiff) * 100
-	if usage < 0 {
-		usage = 0
-	}
-	if usage > 100 {
-		usage = 100
-	}
-	return &usage
-}
-
-type diskInfo struct {
-	used  *int64
-	total *int64
-}
-
-func measureDisk() diskInfo {
-	if runtime.GOOS == "windows" {
-		return diskInfo{}
-	}
-	cmd := exec.Command("df", "-k", "-P", "/")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	done := make(chan error, 1)
-	if err := cmd.Start(); err != nil {
-		return diskInfo{}
-	}
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		if err != nil {
-			return diskInfo{}
-		}
-	case <-time.After(5 * time.Second):
-		cmd.Process.Kill()
-		return diskInfo{}
-	}
-
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) < 2 {
-		return diskInfo{}
-	}
-	parts := strings.Fields(lines[len(lines)-1])
-	if len(parts) < 3 {
-		return diskInfo{}
-	}
-	totalKb, err1 := strconv.ParseInt(parts[1], 10, 64)
-	usedKb, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil {
-		return diskInfo{}
-	}
-	total := totalKb * 1024
-	used := usedKb * 1024
-	return diskInfo{used: &used, total: &total}
-}
-
-var osReleaseNameRe = regexp.MustCompile(`(?m)^PRETTY_NAME="?([^"\n]+)"?`)
-
-func detectOs() string {
-	switch runtime.GOOS {
-	case "linux":
-		if data, err := os.ReadFile("/etc/os-release"); err == nil {
-			if m := osReleaseNameRe.FindStringSubmatch(string(data)); m != nil {
-				return m[1]
-			}
-		}
-		return fmt.Sprintf("Linux %s", kernelRelease())
-	case "darwin":
-		return fmt.Sprintf("macOS %s", kernelRelease())
-	case "windows":
-		return fmt.Sprintf("Windows %s", kernelRelease())
-	default:
-		return fmt.Sprintf("%s %s", runtime.GOOS, kernelRelease())
-	}
-}
-
-func kernelRelease() string {
-	if runtime.GOOS == "windows" {
-		return ""
-	}
-	out, err := exec.Command("uname", "-r").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func cpuModel() string {
-	f, err := os.Open("/proc/cpuinfo")
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "model name") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				return strings.TrimSpace(parts[1])
-			}
-		}
-	}
-	return ""
-}
-
-func cpuCores() int {
-	return runtime.NumCPU()
-}
-
-type memInfo struct {
-	totalBytes uint64
-	freeBytes  uint64
-}
-
-var memInfoRe = regexp.MustCompile(`(\w+):\s+(\d+)\s*kB`)
-
-func readMemInfo() memInfo {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return memInfo{}
-	}
-	values := map[string]uint64{}
-	for _, m := range memInfoRe.FindAllStringSubmatch(string(data), -1) {
-		v, err := strconv.ParseUint(m[2], 10, 64)
-		if err != nil {
-			continue
-		}
-		values[m[1]] = v * 1024
-	}
-	total := values["MemTotal"]
-	available, ok := values["MemAvailable"]
-	if !ok {
-		available = values["MemFree"]
-	}
-	return memInfo{totalBytes: total, freeBytes: available}
-}
-
-func uptimeSeconds() int64 {
-	data, err := os.ReadFile("/proc/uptime")
-	if err != nil {
-		return 0
-	}
-	fields := strings.Fields(string(data))
-	if len(fields) == 0 {
-		return 0
-	}
-	v, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return 0
-	}
-	return int64(v)
-}
-
-func hostname() string {
-	h, err := os.Hostname()
-	if err != nil {
-		return ""
-	}
-	return h
-}
-
-type specs struct {
-	CpuModel       *string `json:"cpuModel"`
-	CpuCores       *int    `json:"cpuCores"`
-	RamTotalBytes  uint64  `json:"ramTotalBytes"`
-	DiskTotalBytes *int64  `json:"diskTotalBytes"`
-}
-
-type metrics struct {
-	AgentVersion      string  `json:"agentVersion"`
-	Hostname          string  `json:"hostname"`
-	Os                string  `json:"os"`
-	UptimeSeconds     int64   `json:"uptimeSeconds"`
-	CpuUsagePercent   *float64 `json:"cpuUsagePercent"`
-	MemoryTotalBytes  uint64  `json:"memoryTotalBytes"`
-	MemoryUsedBytes   uint64  `json:"memoryUsedBytes"`
-	DiskUsedBytes     *int64  `json:"diskUsedBytes"`
-	DiskTotalBytes    *int64  `json:"diskTotalBytes"`
-	Specs             specs   `json:"specs"`
-}
-
-func collectMetrics() metrics {
-	cpuUsageCh := make(chan *float64, 1)
-	diskCh := make(chan diskInfo, 1)
-	go func() { cpuUsageCh <- measureCpuUsage(1 * time.Second) }()
-	go func() { diskCh <- measureDisk() }()
-	cpuUsage := <-cpuUsageCh
-	disk := <-diskCh
-
-	mem := readMemInfo()
-	model := cpuModel()
-	var modelPtr *string
-	if model != "" {
-		modelPtr = &model
-	}
-	cores := cpuCores()
-
-	return metrics{
-		AgentVersion:     AgentVersion,
-		Hostname:         hostname(),
-		Os:               detectOs(),
-		UptimeSeconds:    uptimeSeconds(),
-		CpuUsagePercent:  cpuUsage,
-		MemoryTotalBytes: mem.totalBytes,
-		MemoryUsedBytes:  mem.totalBytes - mem.freeBytes,
-		DiskUsedBytes:    disk.used,
-		DiskTotalBytes:   disk.total,
-		Specs: specs{
-			CpuModel:       modelPtr,
-			CpuCores:       &cores,
-			RamTotalBytes:  mem.totalBytes,
-			DiskTotalBytes: disk.total,
-		},
-	}
-}
-
-// ---- Reporting ---------------------------------------------------------
-
-func postMetrics(payload metrics) (int, string, error) {
+func postJSON(url string, payload interface{}) (int, []byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, ingestURL, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("User-Agent", fmt.Sprintf("layeredy-server-agent/%s (lyrdy.co/server-agent)", AgentVersion))
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return 0, "", err
+		return 0, nil, err
 	}
-	return resp.StatusCode, string(respBody), nil
+	return resp.StatusCode, respBody, nil
 }
 
-func reportOnce() {
-	payload := collectMetrics()
-	status, respBody, err := postMetrics(payload)
+func snippet(b []byte) string {
+	s := string(b)
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+type ingestResponse struct {
+	NextReportSeconds int `json:"nextReportSeconds"`
+}
+
+func reportOnce(collector *metricsCollector) int {
+	payload := collector.collect()
+	status, respBody, err := postJSON(ingestURL, payload)
 	if err != nil {
 		log(fmt.Sprintf("report failed: %s (lyrdy.co/server-agent-error)", err.Error()))
-		return
+		return 0
 	}
 	switch status {
 	case 200:
-		log("reported OK (200) | lyrdy.co/serveragent")
+		if !reportedOK {
+			log("reported OK (200) | lyrdy.co/serveragent")
+			reportedOK = true
+		}
+		var r ingestResponse
+		_ = json.Unmarshal(respBody, &r)
+		return r.NextReportSeconds
 	case 403:
 		log("ERROR 403: invalid token. Check LAYEREDY_TOKEN. Exiting. (lyrdy.co/server-agent-error)")
 		os.Exit(1)
 	case 429:
 		log("rate limited (429) — reporting too frequently. Will retry next cycle. (lyrdy.co/server-agent-error)")
 	default:
-		snippet := respBody
-		if len(snippet) > 200 {
-			snippet = snippet[:200]
-		}
-		log(fmt.Sprintf("unexpected response %d: %s", status, snippet))
+		log(fmt.Sprintf("unexpected response %d: %s", status, snippet(respBody)))
 	}
+	reportedOK = false
+	return 0
 }
 
-// ---- Main --------------------------------------------------------------
+// reportedOK suppresses the per-report success line (which at 5s would flood
+// the journal); it is logged once, then again after any failure recovers.
+var reportedOK bool
+
+func clampInterval(v int) int {
+	if v < minIntervalSeconds {
+		return minIntervalSeconds
+	}
+	if v > maxIntervalSeconds {
+		return maxIntervalSeconds
+	}
+	return v
+}
+
+// envEnabled reads an on/off flag; anything other than an explicit "off"
+// value keeps the default.
+func envEnabled(key string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "0", "false", "no", "off", "disabled":
+		return false
+	case "1", "true", "yes", "on", "enabled":
+		return true
+	}
+	return def
+}
 
 const banner = `
  _               _                     __                                                 _
@@ -438,9 +212,9 @@ func main() {
 
 	token = os.Getenv("LAYEREDY_TOKEN")
 	baseURL = strings.TrimRight(getEnvDefault("LAYEREDY_URL", "https://app.layeredy.com"), "/")
-	intervalSeconds = 60
-	if v, err := strconv.Atoi(os.Getenv("LAYEREDY_INTERVAL")); err == nil && v > intervalSeconds {
-		intervalSeconds = v
+	userInterval := defaultIntervalSeconds
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LAYEREDY_INTERVAL"))); err == nil {
+		userInterval = clampInterval(v)
 	}
 
 	if token == "" {
@@ -449,9 +223,17 @@ func main() {
 	}
 
 	ingestURL = baseURL + "/api/servers/ingest"
+	inventoryURL = baseURL + "/api/servers/inventory"
+
+	invCfg := inventoryConfig{
+		containers: envEnabled("LAYEREDY_CONTAINERS", true),
+		services:   envEnabled("LAYEREDY_SERVICES", true),
+		packages:   envEnabled("LAYEREDY_PACKAGES", true),
+	}
 
 	fmt.Print(banner + "\n")
 	fmt.Printf("Starting Layeredy Server Uptime Agent (v%s)...\n", AgentVersion)
+	log(fmt.Sprintf("reporting every %ds (containers=%t services=%t packages=%t)", userInterval, invCfg.containers, invCfg.services, invCfg.packages))
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -463,13 +245,24 @@ func main() {
 		close(stopCh)
 	}()
 
-	reportOnce()
-	ticker := time.NewTicker(time.Duration(intervalSeconds) * time.Second)
-	defer ticker.Stop()
+	go runInventory(stopCh, invCfg)
+
+	collector := newMetricsCollector()
+	interval := userInterval
 	for {
+		started := time.Now()
+		if next := reportOnce(collector); next > 0 {
+			interval = clampInterval(next)
+			if interval < userInterval {
+				interval = userInterval
+			}
+		}
+		wait := time.Duration(interval)*time.Second - time.Since(started)
+		if wait < time.Second {
+			wait = time.Second
+		}
 		select {
-		case <-ticker.C:
-			reportOnce()
+		case <-time.After(wait):
 		case <-stopCh:
 			return
 		}
