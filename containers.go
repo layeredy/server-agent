@@ -39,6 +39,39 @@ type containerInfo struct {
 	MemoryLimitBytes *uint64  `json:"memoryLimitBytes"`
 	NetRxBytes       *uint64  `json:"netRxBytes"`
 	NetTxBytes       *uint64  `json:"netTxBytes"`
+	NetRxBytesPerSec *float64 `json:"netRxBytesPerSec"`
+	NetTxBytesPerSec *float64 `json:"netTxBytesPerSec"`
+}
+
+
+type containerNetTracker struct {
+	prev map[string]containerNetSample
+}
+
+type containerNetSample struct {
+	rx, tx uint64
+	at     time.Time
+}
+
+func (t *containerNetTracker) rates(id string, rx, tx uint64, now time.Time) (*float64, *float64) {
+	if t.prev == nil {
+		t.prev = map[string]containerNetSample{}
+	}
+	p, ok := t.prev[id]
+	t.prev[id] = containerNetSample{rx: rx, tx: tx, at: now}
+	if !ok {
+		return nil, nil
+	}
+	secs := now.Sub(p.at).Seconds()
+	return rate(rx, p.rx, secs), rate(tx, p.tx, secs)
+}
+
+func (t *containerNetTracker) forget(live map[string]bool) {
+	for id := range t.prev {
+		if !live[id] {
+			delete(t.prev, id)
+		}
+	}
 }
 
 type containersSection struct {
@@ -206,7 +239,7 @@ func describeDockerError(socket string, err error) string {
 	return msg
 }
 
-func collectContainers() containersSection {
+func collectContainers(netTrack *containerNetTracker) containersSection {
 	socket := dockerSocketPath()
 	if socket == "" {
 		return containersSection{Available: false, Error: "no Docker or Podman socket found"}
@@ -287,6 +320,17 @@ func collectContainers() containersSection {
 	}
 	close(jobs)
 	wg.Wait()
+
+	// don't l;ock
+	now := time.Now()
+	live := map[string]bool{}
+	for i := range items {
+		live[list[i].ID] = true
+		if items[i].NetRxBytes != nil && items[i].NetTxBytes != nil {
+			items[i].NetRxBytesPerSec, items[i].NetTxBytesPerSec = netTrack.rates(list[i].ID, *items[i].NetRxBytes, *items[i].NetTxBytes, now)
+		}
+	}
+	netTrack.forget(live)
 
 	return containersSection{Available: true, Runtime: runtimeName, Items: items}
 }

@@ -5,10 +5,17 @@
 // Configuration:
 //   LAYEREDY_TOKEN    (required)  Per-install token from the dashboard.
 //   LAYEREDY_URL      (optional)  Base URL of the platform. Default: https://app.layeredy.com | Generally, you do not need to change this unless you have a Layeredy Enterprise instance.
+//                                 Always used over HTTPS: an http:// URL is upgraded to https://.
 //   LAYEREDY_INTERVAL (optional)  Metrics report interval in seconds. Default/min: 5, max: 3600.
 //   LAYEREDY_CONTAINERS (optional) Report Docker/Podman containers. Default: true.
 //   LAYEREDY_SERVICES   (optional) Report systemd services. Default: true.
 //   LAYEREDY_PACKAGES   (optional) Report pending package updates. Default: true.
+//   LAYEREDY_HARDWARE   (optional) Report temperatures, GPUs and network interfaces. Default: true.
+//   LAYEREDY_STORAGE    (optional) Report filesystems, disks, SMART and RAID health. Default: true.
+//   LAYEREDY_SECURITY   (optional) Report SSH / firewall / fail2ban / auto-update settings
+//                                  and publicly listening ports. Default: true.
+//   LAYEREDY_SMART_DIR  (optional) Where the root SMART timer writes smartctl output.
+//                                  Default: /var/lib/layeredy-server-agent/smart
 //   LAYEREDY_DOCKER_SOCKET (optional) Container runtime socket. Default: auto-detect.
 //
 // NOTICE: Make sure to whitelist app.layeredy.com in your firewall if you have one, so the agent can report metrics to the Layeredy platform.
@@ -27,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,7 +44,7 @@ import (
 	"time"
 )
 
-const AgentVersion = "1.1.0"
+const AgentVersion = "1.2.0"
 
 const (
 	defaultIntervalSeconds = 5
@@ -101,7 +109,46 @@ func log(msg string) {
 	fmt.Printf("[layeredy-server-agent] %s %s\n", time.Now().UTC().Format(time.RFC3339), msg)
 }
 
-var httpClient = &http.Client{Timeout: 15 * time.Second}
+
+var httpClient = &http.Client{
+	Timeout: 15 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func normalizeBaseURL(raw string, allowHTTP bool) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid LAYEREDY_URL %q: %v", raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if allowHTTP {
+			u.Scheme = "http"
+		} else {
+			u.Scheme = "https"
+		}
+	default:
+		return "", fmt.Errorf("invalid LAYEREDY_URL %q: scheme must be https", raw)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("invalid LAYEREDY_URL %q: missing host", raw)
+	}
+	u.User = nil
+	u.RawQuery, u.Fragment = "", ""
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+
+func devHTTPAllowed() bool {
+	return devHTTPBuild && envEnabled("LAYEREDY_DEV_ALLOW_HTTP", false)
+}
 
 func postJSON(url string, payload interface{}) (int, []byte, error) {
 	body, err := json.Marshal(payload)
@@ -211,7 +258,18 @@ func main() {
 	loadDotEnv()
 
 	token = os.Getenv("LAYEREDY_TOKEN")
-	baseURL = strings.TrimRight(getEnvDefault("LAYEREDY_URL", "https://app.layeredy.com"), "/")
+	rawURL := getEnvDefault("LAYEREDY_URL", "https://app.layeredy.com")
+	var err error
+	allowHTTP := devHTTPAllowed()
+	if baseURL, err = normalizeBaseURL(rawURL, allowHTTP); err != nil {
+		fmt.Fprintln(os.Stderr, "[layeredy-server-agent] "+err.Error())
+		os.Exit(1)
+	}
+	if strings.HasPrefix(strings.ToLower(baseURL), "http://") {
+		fmt.Fprintf(os.Stderr, "[layeredy-server-agent] WARNING: DEV BUILD reporting over plain http to %s; the token is sent unencrypted. Never use this build in production.\n", baseURL)
+	} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "http://") {
+		fmt.Fprintf(os.Stderr, "[layeredy-server-agent] LAYEREDY_URL uses http://; the agent only reports over HTTPS, using %s\n", baseURL)
+	}
 	userInterval := defaultIntervalSeconds
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LAYEREDY_INTERVAL"))); err == nil {
 		userInterval = clampInterval(v)
@@ -229,11 +287,18 @@ func main() {
 		containers: envEnabled("LAYEREDY_CONTAINERS", true),
 		services:   envEnabled("LAYEREDY_SERVICES", true),
 		packages:   envEnabled("LAYEREDY_PACKAGES", true),
+		hardware:   envEnabled("LAYEREDY_HARDWARE", true),
+		storage:    envEnabled("LAYEREDY_STORAGE", true),
+		security:   envEnabled("LAYEREDY_SECURITY", true),
+	}
+	if invCfg.hardware {
+		invCfg.gpus = &gpuCollector{}
+		invCfg.gpus.get() 
 	}
 
 	fmt.Print(banner + "\n")
 	fmt.Printf("Starting Layeredy Server Uptime Agent (v%s)...\n", AgentVersion)
-	log(fmt.Sprintf("reporting every %ds (containers=%t services=%t packages=%t)", userInterval, invCfg.containers, invCfg.services, invCfg.packages))
+	log(fmt.Sprintf("reporting every %ds (containers=%t services=%t packages=%t hardware=%t storage=%t security=%t)", userInterval, invCfg.containers, invCfg.services, invCfg.packages, invCfg.hardware, invCfg.storage, invCfg.security))
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -247,7 +312,7 @@ func main() {
 
 	go runInventory(stopCh, invCfg)
 
-	collector := newMetricsCollector()
+	collector := newMetricsCollector(invCfg.gpus)
 	interval := userInterval
 	for {
 		started := time.Now()

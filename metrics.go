@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,7 +44,7 @@ func readCpuTimes() (cpuTimes, error) {
 				continue
 			}
 			total += v
-			if i == 3 || i == 4 { // idle 
+			if i == 3 || i == 4 { // idle
 				idle += v
 			}
 		}
@@ -122,7 +123,7 @@ func measureDisk() diskInfo {
 	return diskInfo{used: &used, total: &total}
 }
 
-// diskCache avoids running `df` every 5s 
+// diskCache avoids running `df` every 5s
 type diskCache struct {
 	ttl     time.Duration
 	value   diskInfo
@@ -161,11 +162,11 @@ func kernelRelease() string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
-	out, err := exec.Command("uname", "-r").Output()
+	out, _, err := runCommand(5*time.Second, "uname", "-r")
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(out)
 }
 
 func cpuModel() string {
@@ -287,6 +288,11 @@ type metrics struct {
 	MemoryUsedBytes  uint64   `json:"memoryUsedBytes"`
 	DiskUsedBytes    *int64   `json:"diskUsedBytes"`
 	DiskTotalBytes   *int64   `json:"diskTotalBytes"`
+	NetRxBytesPerSec *float64 `json:"netRxBytesPerSec"`
+	NetTxBytesPerSec *float64 `json:"netTxBytesPerSec"`
+	CpuTempC         *float64 `json:"cpuTempC"`
+	GpuTempC         *float64 `json:"gpuTempC"`
+	GpuUtilPercent   *float64 `json:"gpuUtilPercent"`
 	Specs            specs    `json:"specs"`
 }
 
@@ -294,10 +300,14 @@ type metricsCollector struct {
 	cpu  cpuSampler
 	disk diskCache
 	host hostInfoCache
+	net  netSampler
+	gpus *gpuCollector // nil when hardware reporting is disabled
 }
 
-func newMetricsCollector() *metricsCollector {
-	return &metricsCollector{disk: diskCache{ttl: 60 * time.Second}}
+func newMetricsCollector(gpus *gpuCollector) *metricsCollector {
+	c := &metricsCollector{disk: diskCache{ttl: 60 * time.Second}, gpus: gpus}
+	c.net.sample() // prime the counters so the first report has a rate
+	return c
 }
 
 func (c *metricsCollector) collect() metrics {
@@ -306,6 +316,13 @@ func (c *metricsCollector) collect() metrics {
 	host := c.host.get()
 	mem := readMemInfo()
 	cores := host.cpuCores
+	netr := c.net.sample()
+
+	var cpuTemp, gpuTemp, gpuUtil *float64
+	if c.gpus != nil {
+		cpuTemp = cpuTemperature(readSensors())
+		gpuUtil, gpuTemp = gpuSummary(c.gpus.get())
+	}
 
 	return metrics{
 		AgentVersion:     AgentVersion,
@@ -317,6 +334,11 @@ func (c *metricsCollector) collect() metrics {
 		MemoryUsedBytes:  mem.totalBytes - mem.freeBytes,
 		DiskUsedBytes:    disk.used,
 		DiskTotalBytes:   disk.total,
+		NetRxBytesPerSec: netr.rxPerSec,
+		NetTxBytesPerSec: netr.txPerSec,
+		CpuTempC:         cpuTemp,
+		GpuTempC:         gpuTemp,
+		GpuUtilPercent:   gpuUtil,
 		Specs: specs{
 			CpuModel:       host.cpuModel,
 			CpuCores:       &cores,
@@ -326,13 +348,34 @@ func (c *metricsCollector) collect() metrics {
 	}
 }
 
+var errCommandTimeout = errors.New("command timed out")
+
+const (
+	commandKillGrace = 2 * time.Second
+	commandPipeGrace = time.Second
+)
+
+var (
+	stuckMu       sync.Mutex
+	stuckCommands = map[string]bool{}
+)
+
 
 func runCommand(timeout time.Duration, name string, args ...string) (string, int, error) {
+	stuckMu.Lock()
+	stuck := stuckCommands[name]
+	stuckMu.Unlock()
+	if stuck {
+		return "", -1, fmt.Errorf("%s: previous run is still stuck, skipping: %w", name, errCommandTimeout)
+	}
+
 	cmd := exec.Command(name, args...)
 	cmd.Env = append(os.Environ(), "LANG=C", "LC_ALL=C")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	cmd.WaitDelay = commandPipeGrace
+	configureProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return "", -1, err
 	}
@@ -356,8 +399,20 @@ func runCommand(timeout time.Duration, name string, args ...string) (string, int
 		}
 		return stdout.String(), code, nil
 	case <-time.After(timeout):
-		_ = cmd.Process.Kill()
-		<-done
-		return "", -1, fmt.Errorf("%s timed out after %s", name, timeout)
+		killProcess(cmd)
+		select {
+		case <-done:
+		case <-time.After(commandKillGrace):
+			stuckMu.Lock()
+			stuckCommands[name] = true
+			stuckMu.Unlock()
+			go func() {
+				<-done
+				stuckMu.Lock()
+				delete(stuckCommands, name)
+				stuckMu.Unlock()
+			}()
+		}
+		return "", -1, fmt.Errorf("%s timed out after %s: %w", name, timeout, errCommandTimeout)
 	}
 }
