@@ -7,6 +7,7 @@
 //   LAYEREDY_URL      (optional)  Base URL of the platform. Default: https://app.layeredy.com | Generally, you do not need to change this unless you have a Layeredy Enterprise instance.
 //                                 Always used over HTTPS: an http:// URL is upgraded to https://.
 //   LAYEREDY_INTERVAL (optional)  Metrics report interval in seconds. Default/min: 5, max: 3600.
+//   LAYEREDY_AUTO_UPDATE (optional) Check for and install agent updates. Default: false.
 //   LAYEREDY_CONTAINERS (optional) Report Docker/Podman containers. Default: true.
 //   LAYEREDY_SERVICES   (optional) Report systemd services. Default: true.
 //   LAYEREDY_PACKAGES   (optional) Report pending package updates. Default: true.
@@ -255,6 +256,17 @@ const banner = `
 `
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--update" {
+		version, err := updateAgent(newUpdateClient(), AgentVersion)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if version != AgentVersion {
+			fmt.Println(version)
+		}
+		return
+	}
 	loadDotEnv()
 
 	token = os.Getenv("LAYEREDY_TOKEN")
@@ -311,6 +323,9 @@ func main() {
 	}()
 
 	go runInventory(stopCh, invCfg)
+	if envEnabled("LAYEREDY_AUTO_UPDATE", false) && !envEnabled("LAYEREDY_UPDATE_MANAGED", false) {
+		go runAutoUpdater(stopCh)
+	}
 
 	collector := newMetricsCollector(invCfg.gpus)
 	interval := userInterval
