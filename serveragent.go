@@ -45,7 +45,7 @@ import (
 	"time"
 )
 
-const AgentVersion = "1.2.0"
+const AgentVersion = "1.2.2"
 
 const (
 	defaultIntervalSeconds = 5
