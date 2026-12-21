@@ -225,8 +225,10 @@ func (c *hostInfoCache) get() hostInfo {
 }
 
 type memInfo struct {
-	totalBytes uint64
-	freeBytes  uint64
+	totalBytes          uint64
+	freeBytes           uint64
+	active, cache, arc  *uint64
+	swapUsed, swapTotal *uint64
 }
 
 var memInfoRe = regexp.MustCompile(`(\w+):\s+(\d+)\s*kB`)
@@ -252,7 +254,15 @@ func readMemInfo() memInfo {
 	if available > total {
 		available = total
 	}
-	return memInfo{totalBytes: total, freeBytes: available}
+	mem := memInfo{totalBytes: total, freeBytes: available}
+	mem.active, mem.cache, mem.arc = memComponents(values, total)
+	swapTotal, hasTotal := values["SwapTotal"]
+	swapFree, hasFree := values["SwapFree"]
+	if hasTotal && hasFree && swapFree <= swapTotal {
+		swapUsed := swapTotal - swapFree
+		mem.swapUsed, mem.swapTotal = &swapUsed, &swapTotal
+	}
+	return mem
 }
 
 func uptimeSeconds() int64 {
@@ -279,34 +289,47 @@ type specs struct {
 }
 
 type metrics struct {
-	AgentVersion     string   `json:"agentVersion"`
-	Hostname         string   `json:"hostname"`
-	Os               string   `json:"os"`
-	UptimeSeconds    int64    `json:"uptimeSeconds"`
-	CpuUsagePercent  *float64 `json:"cpuUsagePercent"`
-	MemoryTotalBytes uint64   `json:"memoryTotalBytes"`
-	MemoryUsedBytes  uint64   `json:"memoryUsedBytes"`
-	DiskUsedBytes    *int64   `json:"diskUsedBytes"`
-	DiskTotalBytes   *int64   `json:"diskTotalBytes"`
-	NetRxBytesPerSec *float64 `json:"netRxBytesPerSec"`
-	NetTxBytesPerSec *float64 `json:"netTxBytesPerSec"`
-	CpuTempC         *float64 `json:"cpuTempC"`
-	GpuTempC         *float64 `json:"gpuTempC"`
-	GpuUtilPercent   *float64 `json:"gpuUtilPercent"`
-	Specs            specs    `json:"specs"`
+	AgentVersion                string   `json:"agentVersion"`
+	Hostname                    string   `json:"hostname"`
+	Os                          string   `json:"os"`
+	UptimeSeconds               int64    `json:"uptimeSeconds"`
+	CpuUsagePercent             *float64 `json:"cpuUsagePercent"`
+	MemoryTotalBytes            uint64   `json:"memoryTotalBytes"`
+	MemoryUsedBytes             uint64   `json:"memoryUsedBytes"`
+	DiskUsedBytes               *int64   `json:"diskUsedBytes"`
+	DiskTotalBytes              *int64   `json:"diskTotalBytes"`
+	NetRxBytesPerSec            *float64 `json:"netRxBytesPerSec"`
+	NetTxBytesPerSec            *float64 `json:"netTxBytesPerSec"`
+	CpuTempC                    *float64 `json:"cpuTempC"`
+	GpuTempC                    *float64 `json:"gpuTempC"`
+	GpuUtilPercent              *float64 `json:"gpuUtilPercent"`
+	MemoryActiveBytes           *uint64  `json:"memoryActiveBytes,omitempty"`
+	MemoryCacheBytes            *uint64  `json:"memoryCacheBytes,omitempty"`
+	MemoryArcBytes              *uint64  `json:"memoryArcBytes,omitempty"`
+	SwapUsedBytes               *uint64  `json:"swapUsedBytes,omitempty"`
+	SwapTotalBytes              *uint64  `json:"swapTotalBytes,omitempty"`
+	RootReadBytesPerSec         *float64 `json:"rootReadBytesPerSec,omitempty"`
+	RootWriteBytesPerSec        *float64 `json:"rootWriteBytesPerSec,omitempty"`
+	LayeredyPacketLossPercent   *float64 `json:"layeredyPacketLossPercent,omitempty"`
+	CloudflarePacketLossPercent *float64 `json:"cloudflarePacketLossPercent,omitempty"`
+	GooglePacketLossPercent     *float64 `json:"googlePacketLossPercent,omitempty"`
+	Specs                       specs    `json:"specs"`
 }
 
 type metricsCollector struct {
-	cpu  cpuSampler
-	disk diskCache
-	host hostInfoCache
-	net  netSampler
-	gpus *gpuCollector // nil when hardware reporting is disabled
+	cpu    cpuSampler
+	disk   diskCache
+	host   hostInfoCache
+	net    netSampler
+	rootIO rootIOSampler
+	loss   packetLossSampler
+	gpus   *gpuCollector // nil when hardware reporting is disabled
 }
 
 func newMetricsCollector(gpus *gpuCollector) *metricsCollector {
 	c := &metricsCollector{disk: diskCache{ttl: 60 * time.Second}, gpus: gpus}
 	c.net.sample() // prime the counters so the first report has a rate
+	c.rootIO.sample()
 	return c
 }
 
@@ -317,6 +340,8 @@ func (c *metricsCollector) collect() metrics {
 	mem := readMemInfo()
 	cores := host.cpuCores
 	netr := c.net.sample()
+	rootRead, rootWrite := c.rootIO.sample()
+	loss := c.loss.sample()
 
 	var cpuTemp, gpuTemp, gpuUtil *float64
 	if c.gpus != nil {
@@ -325,20 +350,30 @@ func (c *metricsCollector) collect() metrics {
 	}
 
 	return metrics{
-		AgentVersion:     AgentVersion,
-		Hostname:         host.hostname,
-		Os:               host.os,
-		UptimeSeconds:    uptimeSeconds(),
-		CpuUsagePercent:  cpuUsage,
-		MemoryTotalBytes: mem.totalBytes,
-		MemoryUsedBytes:  mem.totalBytes - mem.freeBytes,
-		DiskUsedBytes:    disk.used,
-		DiskTotalBytes:   disk.total,
-		NetRxBytesPerSec: netr.rxPerSec,
-		NetTxBytesPerSec: netr.txPerSec,
-		CpuTempC:         cpuTemp,
-		GpuTempC:         gpuTemp,
-		GpuUtilPercent:   gpuUtil,
+		AgentVersion:                AgentVersion,
+		Hostname:                    host.hostname,
+		Os:                          host.os,
+		UptimeSeconds:               uptimeSeconds(),
+		CpuUsagePercent:             cpuUsage,
+		MemoryTotalBytes:            mem.totalBytes,
+		MemoryUsedBytes:             mem.totalBytes - mem.freeBytes,
+		DiskUsedBytes:               disk.used,
+		DiskTotalBytes:              disk.total,
+		NetRxBytesPerSec:            netr.rxPerSec,
+		NetTxBytesPerSec:            netr.txPerSec,
+		CpuTempC:                    cpuTemp,
+		GpuTempC:                    gpuTemp,
+		GpuUtilPercent:              gpuUtil,
+		MemoryActiveBytes:           mem.active,
+		MemoryCacheBytes:            mem.cache,
+		MemoryArcBytes:              mem.arc,
+		SwapUsedBytes:               mem.swapUsed,
+		SwapTotalBytes:              mem.swapTotal,
+		RootReadBytesPerSec:         rootRead,
+		RootWriteBytesPerSec:        rootWrite,
+		LayeredyPacketLossPercent:   loss[0],
+		CloudflarePacketLossPercent: loss[1],
+		GooglePacketLossPercent:     loss[2],
 		Specs: specs{
 			CpuModel:       host.cpuModel,
 			CpuCores:       &cores,
@@ -359,7 +394,6 @@ var (
 	stuckMu       sync.Mutex
 	stuckCommands = map[string]bool{}
 )
-
 
 func runCommand(timeout time.Duration, name string, args ...string) (string, int, error) {
 	stuckMu.Lock()
