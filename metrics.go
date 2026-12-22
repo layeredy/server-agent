@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -14,6 +15,24 @@ import (
 	"sync"
 	"time"
 )
+
+func readLoadAverages() (averages [3]*float64) {
+	data, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return averages
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < len(averages) {
+		return averages
+	}
+	for i := range averages {
+		value, err := strconv.ParseFloat(fields[i], 64)
+		if err == nil && value >= 0 && !math.IsInf(value, 0) {
+			averages[i] = &value
+		}
+	}
+	return averages
+}
 
 type cpuTimes struct {
 	idle  uint64
@@ -294,6 +313,9 @@ type metrics struct {
 	Os                          string   `json:"os"`
 	UptimeSeconds               int64    `json:"uptimeSeconds"`
 	CpuUsagePercent             *float64 `json:"cpuUsagePercent"`
+	CpuLoadAvg1m                *float64 `json:"cpuLoadAvg1m,omitempty"`
+	CpuLoadAvg5m                *float64 `json:"cpuLoadAvg5m,omitempty"`
+	CpuLoadAvg15m               *float64 `json:"cpuLoadAvg15m,omitempty"`
 	MemoryTotalBytes            uint64   `json:"memoryTotalBytes"`
 	MemoryUsedBytes             uint64   `json:"memoryUsedBytes"`
 	DiskUsedBytes               *int64   `json:"diskUsedBytes"`
@@ -335,6 +357,7 @@ func newMetricsCollector(gpus *gpuCollector) *metricsCollector {
 
 func (c *metricsCollector) collect() metrics {
 	cpuUsage := c.cpu.sample()
+	load := readLoadAverages()
 	disk := c.disk.get()
 	host := c.host.get()
 	mem := readMemInfo()
@@ -355,6 +378,9 @@ func (c *metricsCollector) collect() metrics {
 		Os:                          host.os,
 		UptimeSeconds:               uptimeSeconds(),
 		CpuUsagePercent:             cpuUsage,
+		CpuLoadAvg1m:                load[0],
+		CpuLoadAvg5m:                load[1],
+		CpuLoadAvg15m:               load[2],
 		MemoryTotalBytes:            mem.totalBytes,
 		MemoryUsedBytes:             mem.totalBytes - mem.freeBytes,
 		DiskUsedBytes:               disk.used,

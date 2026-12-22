@@ -34,6 +34,7 @@ func smartDir() string {
 
 type filesystemInfo struct {
 	Device     string `json:"device"`
+	Drive      string `json:"drive,omitempty"`
 	Mount      string `json:"mount"`
 	FsType     string `json:"fsType"`
 	TotalBytes uint64 `json:"totalBytes"`
@@ -638,12 +639,48 @@ func collectZpools() []zfsPool {
 }
 
 
+func attachFilesystemDrives(filesystems []filesystemInfo, disks []driveInfo) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return
+	}
+	devices := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 6 {
+			devices[unescapeMount(fields[4])] = fields[2]
+		}
+	}
+	names := make(map[string]bool)
+	for _, disk := range disks {
+		names[disk.Name] = true
+	}
+	for i := range filesystems {
+		device := devices[filesystems[i].Mount]
+		if device == "" {
+			continue
+		}
+		block, err := filepath.EvalSymlinks(filepath.Join("/sys/dev/block", device))
+		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(block, "partition")); err == nil {
+			block = filepath.Dir(block)
+		}
+		name := "/dev/" + filepath.Base(block)
+		if names[name] {
+			filesystems[i].Drive = name
+		}
+	}
+}
+
 func collectStorage() storageSection {
 	sec := storageSection{Available: true}
 	sec.Filesystems = collectFilesystems()
 	smartDisks, st := readSmartFiles(smartDir())
 	sec.Smart = st
 	sec.Disks = mergeDisks(collectBlockDevices(), smartDisks)
+	attachFilesystemDrives(sec.Filesystems, sec.Disks)
 	if f, err := os.Open("/proc/mdstat"); err == nil {
 		data, _ := io.ReadAll(io.LimitReader(bufio.NewReader(f), 1<<20))
 		f.Close()
